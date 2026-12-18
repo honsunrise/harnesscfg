@@ -137,6 +137,19 @@ fn json_of(path: &Path) -> Value {
     serde_json::from_str(&read(path)).unwrap()
 }
 
+fn jsonc_of(path: &Path) -> Value {
+    let raw = fs::read(path).unwrap();
+    harnesscfg::format::Edit::parse(
+        harnesscfg::format::Format::Json,
+        harnesscfg::format::Root::Object,
+        &raw,
+        path,
+    )
+    .unwrap()
+    .value()
+    .clone()
+}
+
 #[test]
 fn cli_first_use_accepts_omitted_and_empty_previous_manifest() {
     for previous in [None, Some(Path::new(""))] {
@@ -850,4 +863,75 @@ fn one_file_can_sync_a_list_and_a_record() {
     assert!(text.contains("custom/mine"), "{text}");
     assert!(text.contains("mine: custom/mine"), "{text}");
     assert!(text.contains("theme: dark"), "{text}");
+}
+
+#[test]
+fn replace_overwrites_owned_keys_verbatim_while_preserving_comments_and_unmanaged_fields() {
+    let mut f = Fixture::new();
+    let target = f.entry(
+        "pi/settings.json",
+        "pi",
+        Some("json"),
+        r#"{"packages":["npm:pi-web-access@0.46.0",{"source":"npm:pi-interactive-shell@0.18.0","extensions":[]}],"policy":{"strict":true}}"#,
+        json!({"sync": {"kind": "replace", "keys": ["packages", "policy"]}}),
+    );
+    f.put(
+        &target,
+        "{\n  // keep my theme comment\n  \"theme\": \"dark\",\n  \"packages\": [\"npm:pi-lens@4.1.5\", \"npm:custom@1.0.0\"],\n  \"policy\": {\"strict\": false, \"localOverride\": true}\n}\n",
+    );
+    f.apply();
+    let text = read(&target);
+    assert!(text.contains("// keep my theme comment"), "{text}");
+    let value = jsonc_of(&target);
+    assert_eq!(value["theme"], "dark");
+    assert_eq!(
+        value["packages"],
+        json!([
+            "npm:pi-web-access@0.46.0",
+            {"source": "npm:pi-interactive-shell@0.18.0", "extensions": []}
+        ])
+    );
+    assert_eq!(value["policy"], json!({"strict": true}));
+    assert!(f.apply().writes.is_empty());
+}
+
+#[test]
+fn list_syncs_mixed_packages_across_generations_preserving_custom_entries_and_comments() {
+    let mut f = Fixture::new();
+    let target = f.entry(
+        "pi/settings.json",
+        "pi",
+        Some("json"),
+        r#"{"packages":["npm:pi-lens@4.1.5","npm:pi-web-access@0.45.0",{"source":"npm:pi-interactive-shell@0.18.0","extensions":[]}]}"#,
+        json!({"sync": {"kind": "list", "field": "packages", "idField": "source"}}),
+    );
+    f.put(
+        &target,
+        "{\n  // user comment\n  \"theme\": \"dark\",\n  \"packages\": [\n    \"npm:pi-lens@4.1.5\",\n    \"npm:my-local@1.0.0\",\n    \"npm:pi-web-access@0.45.0\",\n    {\"source\": \"npm:pi-interactive-shell@0.18.0\", \"extensions\": [], \"local\": true}\n  ]\n}\n",
+    );
+    f.apply();
+    f.next_generation();
+    f.retemplate(
+        "pi/settings.json",
+        r#"{"packages":["npm:pi-web-access@0.46.0",{"source":"npm:pi-interactive-shell@0.18.0","extensions":[],"skills":[]}]}"#,
+    );
+    f.apply();
+    let text = read(&target);
+    assert!(text.contains("// user comment"), "{text}");
+    let value = jsonc_of(&target);
+    assert_eq!(value["theme"], "dark");
+    assert_eq!(
+        value["packages"],
+        json!([
+            "npm:my-local@1.0.0",
+            "npm:pi-web-access@0.46.0",
+            {
+                "source": "npm:pi-interactive-shell@0.18.0",
+                "extensions": [],
+                "local": true,
+                "skills": []
+            }
+        ])
+    );
+    assert!(f.apply().writes.is_empty());
 }

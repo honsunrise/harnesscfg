@@ -151,6 +151,8 @@ $ harnesscfg status <manifest> # per-file state: missing / store-link / writable
 | `providers` | `<field>.<provider>.<catalog>` records by id (default `providers.*.{models,modelOverrides}`); a provider Nix adds is copied whole | `omp/models.yml`, `pi/models.json`, `opencode/opencode.json` |
 | `preset` | `keys` and model-related `env` entries of a preset file | Claude / Codex model presets |
 | `patch` | the provider catalogs inside one entry (`id`) of a YAML patch list `file` in a directory bundle | DeepSeek Harness profiles |
+| `replace` | top-level `keys` replaced verbatim from the template on every activation (no recursive merge) | `pi/settings.json` (`packages`) |
+| `list` | top-level array `field` of strings or mixed strings/objects keyed by `idField`; custom entries stay first | `pi/settings.json` (`packages`) |
 
 A `sync` may be a list of specs, applied in order, when one file has unrelated
 Nix-owned fields (for example an enabled list and a role record).

@@ -76,10 +76,12 @@ let
         "preset"
         "providers"
         "patch"
+        "replace"
+        "list"
       ];
       description = ''
         Which fields of the file Nix owns; every other field stays with the
-        client. Extra attributes are passed through, e.g. `field`,
+        client. Extra attributes are passed through, e.g. `field`, `idField`,
         `catalogs`, `keys`, `envKeys`, `envPrefixes`, `id`, `file`.
         See docs/MANIFEST.md.
       '';

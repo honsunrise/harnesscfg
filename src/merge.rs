@@ -110,6 +110,10 @@ pub fn sync(spec: &Sync, user: &mut Value, current: &Value, previous: &Value) ->
             };
             sync_providers(providers, &pick(&new)?, &pick(&old)?, catalogs)
         }
+        Sync::Replace { keys } => replace(user, current, keys),
+        Sync::List { field, id_field } => {
+            sync_list(user, current, previous, field, id_field.as_deref())
+        }
     }
 }
 
@@ -137,6 +141,109 @@ fn enabled(user: &mut Value, current: &Value, previous: &Value, field: &str) -> 
         .collect();
     result.extend(new.into_iter().map(Value::String));
     object_mut(user)?.insert(field.to_owned(), Value::Array(result));
+    Ok(())
+}
+
+fn replace(user: &mut Value, current: &Value, keys: &[String]) -> SyncResult<()> {
+    let target = object_mut(user)?;
+    let source = object(current)?;
+    for key in keys {
+        match source.get(key) {
+            Some(value) => {
+                target.insert(key.clone(), value.clone());
+            }
+            None => {
+                target.shift_remove(key);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn item_id(item: &Value, field: &str, id_field: Option<&str>) -> SyncResult<String> {
+    if let Some(s) = item.as_str() {
+        if s.is_empty() {
+            return Err(format!("{field} entries must be non-empty strings"));
+        }
+        return Ok(s.to_owned());
+    }
+    let Some(id_key) = id_field else {
+        return Err(format!("{field} must list non-empty strings"));
+    };
+    let Some(obj) = item.as_object() else {
+        return Err(format!(
+            "{field} entries must be non-empty strings or objects with {id_key}"
+        ));
+    };
+    obj.get(id_key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{field} object entries must have a non-empty string {id_key}"))
+}
+
+fn parse_list(
+    doc: &Value,
+    field: &str,
+    id_field: Option<&str>,
+) -> SyncResult<Option<Map<String, Value>>> {
+    let Some(value) = object(doc)?.get(field) else {
+        return Ok(None);
+    };
+    let items = value
+        .as_array()
+        .ok_or_else(|| format!("{field} must be a list"))?;
+    let mut records = Map::new();
+    for item in items {
+        let id = item_id(item, field, id_field)?;
+        if records.insert(id.clone(), item.clone()).is_some() {
+            return Err(format!("duplicate {field} entry {id}"));
+        }
+    }
+    Ok(Some(records))
+}
+
+fn sync_list(
+    user: &mut Value,
+    current: &Value,
+    previous: &Value,
+    field: &str,
+    id_field: Option<&str>,
+) -> SyncResult<()> {
+    let current_list = parse_list(current, field, id_field)?;
+    let current_has_field = current_list.is_some();
+    let new = current_list.unwrap_or_default();
+    let old = parse_list(previous, field, id_field)?.unwrap_or_default();
+    let selected = parse_list(user, field, id_field)?.unwrap_or_default();
+
+    let mut result: Vec<Value> = selected
+        .iter()
+        .filter(|(id, _)| !new.contains_key(*id) && !old.contains_key(*id))
+        .map(|(_, value)| value.clone())
+        .collect();
+
+    for (id, value) in &new {
+        match (value, selected.get(id)) {
+            (Value::Object(new_obj), Some(Value::Object(user_obj))) => {
+                let mut merged = user_obj.clone();
+                let prev_obj = old
+                    .get(id)
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                sync_owned(&mut merged, new_obj, &prev_obj);
+                result.push(Value::Object(merged));
+            }
+            _ => result.push(value.clone()),
+        }
+    }
+
+    let target = object_mut(user)?;
+    if current_has_field || !result.is_empty() {
+        target.insert(field.to_owned(), Value::Array(result));
+    } else {
+        target.shift_remove(field);
+    }
     Ok(())
 }
 
@@ -518,5 +625,157 @@ mod tests {
         );
         assert_eq!(user[1], json!({"id": "other", "config": {"v": 1}}));
         assert_eq!(user.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn replace_overwrites_declared_keys_verbatim_including_objects_and_removals() {
+        let spec = Sync::Replace {
+            keys: vec!["packages".into(), "hooks".into(), "dropped".into()],
+        };
+        let mut user = json!({
+            "theme": "mine",
+            "packages": ["npm:pi-lens@4.1.5", "npm:custom@1.0.0"],
+            "hooks": {"managed": "old", "userExtra": true},
+            "dropped": {"keep": false}
+        });
+        let current = json!({
+            "theme": "template",
+            "packages": ["npm:pi-web-access@0.46.0"],
+            "hooks": {"managed": "new"}
+        });
+        sync(&spec, &mut user, &current, &json!({})).unwrap();
+        assert_eq!(
+            user,
+            json!({
+                "theme": "mine",
+                "packages": ["npm:pi-web-access@0.46.0"],
+                "hooks": {"managed": "new"}
+            })
+        );
+    }
+
+    #[test]
+    fn list_merges_mixed_string_and_object_items_preserving_custom_entries() {
+        let spec = Sync::List {
+            field: "packages".into(),
+            id_field: Some("source".into()),
+        };
+        let previous = json!({
+            "packages": [
+                "npm:pi-lens@4.1.5",
+                "npm:pi-web-access@0.45.0",
+                {
+                    "source": "npm:pi-interactive-shell@0.18.0",
+                    "extensions": [],
+                    "obsolete": true
+                }
+            ]
+        });
+        let mut user = json!({
+            "theme": "mine",
+            "packages": [
+                "npm:pi-lens@4.1.5",
+                "npm:user-pkg@1.0.0",
+                {
+                    "source": "npm:user-obj@2.0.0",
+                    "flag": true
+                },
+                "npm:pi-web-access@0.45.0",
+                {
+                    "source": "npm:pi-interactive-shell@0.18.0",
+                    "extensions": [],
+                    "obsolete": true,
+                    "userFlag": "keep"
+                }
+            ]
+        });
+        let current = json!({
+            "packages": [
+                "npm:pi-web-access@0.46.0",
+                {
+                    "source": "npm:pi-interactive-shell@0.18.0",
+                    "extensions": [],
+                    "skills": []
+                }
+            ]
+        });
+        sync(&spec, &mut user, &current, &previous).unwrap();
+        assert_eq!(
+            user,
+            json!({
+                "theme": "mine",
+                "packages": [
+                    "npm:user-pkg@1.0.0",
+                    {"source": "npm:user-obj@2.0.0", "flag": true},
+                    "npm:pi-web-access@0.46.0",
+                    {
+                        "source": "npm:pi-interactive-shell@0.18.0",
+                        "extensions": [],
+                        "userFlag": "keep",
+                        "skills": []
+                    }
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn list_handles_shape_changes_removals_and_validation() {
+        let mixed = Sync::List {
+            field: "packages".into(),
+            id_field: Some("source".into()),
+        };
+        // String -> object and object -> string transitions replace the element.
+        let mut user = json!({
+            "packages": ["npm:a@1", {"source": "npm:b@1", "extra": 1}]
+        });
+        let prev = json!({"packages": ["npm:a@1", {"source": "npm:b@1"}]});
+        let cur = json!({"packages": [{"source": "npm:a@1", "skills": []}, "npm:b@1"]});
+        sync(&mixed, &mut user, &cur, &prev).unwrap();
+        assert_eq!(
+            user,
+            json!({"packages": [{"source": "npm:a@1", "skills": []}, "npm:b@1"]})
+        );
+
+        // Removing the field from template drops it once no custom items remain.
+        let mut user = json!({"packages": ["npm:old"], "theme": "mine"});
+        sync(
+            &mixed,
+            &mut user,
+            &json!({}),
+            &json!({"packages": ["npm:old"]}),
+        )
+        .unwrap();
+        assert_eq!(user, json!({"theme": "mine"}));
+
+        // Duplicate ids and malformed entries are rejected.
+        let mut dup = json!({"packages": ["npm:a", {"source": "npm:a"}]});
+        assert!(sync(&mixed, &mut dup, &json!({"packages": []}), &json!({})).is_err());
+
+        let strings_only = Sync::List {
+            field: "extensions".into(),
+            id_field: None,
+        };
+        let mut obj_in_strings = json!({"extensions": [{"source": "x"}]});
+        assert!(
+            sync(
+                &strings_only,
+                &mut obj_in_strings,
+                &json!({"extensions": []}),
+                &json!({})
+            )
+            .is_err()
+        );
+
+        let mut missing_id = json!({"packages": [{"name": "x"}]});
+        assert!(
+            sync(
+                &mixed,
+                &mut missing_id,
+                &json!({"packages": []}),
+                &json!({})
+            )
+            .is_err()
+        );
     }
 }

@@ -59,6 +59,15 @@ let
   enabled = {
     kind = "enabled";
   };
+  replace = {
+    kind = "replace";
+    keys = [ "packages" ];
+  };
+  list = {
+    kind = "list";
+    field = "packages";
+    idField = "source";
+  };
   cases = [
     {
       format = null;
@@ -112,6 +121,24 @@ let
         patch
         enabled
       ];
+      expected = false;
+    }
+    {
+      format = "json";
+      sync = [
+        replace
+        list
+      ];
+      expected = true;
+    }
+    {
+      format = null;
+      sync = replace;
+      expected = false;
+    }
+    {
+      format = null;
+      sync = list;
       expected = false;
     }
   ];

@@ -122,3 +122,33 @@ The entry is a directory bundle whose `file` is a YAML list of
 `{id, config}` patches. The patch with `id` gets `providers`-style catalog
 merging on `config.<field>`. If the bundle does not exist (or is a store link)
 the whole bundle is copied; afterwards only `file` is touched.
+
+### `replace`
+
+| Field | Default |
+| --- | --- |
+| `keys` | — (non-empty list of top-level keys) |
+
+Each listed top-level key is replaced verbatim with its value in `current` on
+every activation (including nested objects and arrays, without merging
+user-added subkeys). Keys absent from `current` are removed. Keys outside
+`keys` are untouched.
+
+### `list`
+
+| Field | Default |
+| --- | --- |
+| `field` | — (non-empty top-level array field) |
+| `idField` | `null` |
+
+Three-way merge of a top-level array. When `idField` is omitted, every element
+must be a non-empty string. When `idField` is set (for example `source`), each
+element may be a non-empty string or an object with a non-empty string under
+`idField`. Duplicate identities within a list are rejected.
+
+Items in the user file whose identity appears in neither `previous` nor
+`current` stay in front in user order. Items present in `previous` and absent
+from `current` are removed. Items in `current` follow in template order; when
+both the user and `current` have an object with the same identity, its fields
+are merged with `preset`-style ownership rules so user-added keys survive. If
+`current` omits `field` and no custom items remain, the field is removed.

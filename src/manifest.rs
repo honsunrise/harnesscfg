@@ -113,6 +113,16 @@ pub enum Sync {
         #[serde(default = "catalogs")]
         catalogs: Vec<String>,
     },
+    /// Top-level fields replaced verbatim from the template on every activation.
+    Replace { keys: Vec<String> },
+    /// A list of strings or mixed strings/objects keyed by `idField`; custom
+    /// items stay in front while retired Nix items are removed.
+    #[serde(rename_all = "camelCase")]
+    List {
+        field: String,
+        #[serde(default)]
+        id_field: Option<String>,
+    },
 }
 
 impl Sync {
@@ -208,7 +218,11 @@ impl Manifest {
                 || entry.sync.iter().any(|spec| {
                     matches!(
                         spec,
-                        Sync::Enabled { .. } | Sync::Preset { .. } | Sync::Providers { .. }
+                        Sync::Enabled { .. }
+                            | Sync::Preset { .. }
+                            | Sync::Providers { .. }
+                            | Sync::Replace { .. }
+                            | Sync::List { .. }
                     )
                 });
             if needs_format && entry.format.is_none() {
@@ -216,6 +230,27 @@ impl Manifest {
                     "{}: merge and model sync need a format",
                     entry.name
                 )));
+            }
+            for spec in &entry.sync {
+                match spec {
+                    Sync::Replace { keys }
+                        if keys.is_empty() || keys.iter().any(String::is_empty) =>
+                    {
+                        return Err(invalid(format!(
+                            "{}: replace sync needs non-empty keys",
+                            entry.name
+                        )));
+                    }
+                    Sync::List { field, id_field }
+                        if field.is_empty() || id_field.as_deref() == Some("") =>
+                    {
+                        return Err(invalid(format!(
+                            "{}: list sync needs non-empty field and idField",
+                            entry.name
+                        )));
+                    }
+                    _ => {}
+                }
             }
         }
         Ok(manifest)
@@ -292,5 +327,81 @@ mod tests {
             ]
         );
         assert!(entry(json!(null)).sync.is_empty());
+        assert_eq!(
+            entry(json!([
+                {"kind": "replace", "keys": ["packages", "hooks"]},
+                {"kind": "list", "field": "packages", "idField": "source"},
+                {"kind": "list", "field": "extensions"},
+            ]))
+            .sync,
+            vec![
+                Sync::Replace {
+                    keys: vec!["packages".into(), "hooks".into()],
+                },
+                Sync::List {
+                    field: "packages".into(),
+                    id_field: Some("source".into()),
+                },
+                Sync::List {
+                    field: "extensions".into(),
+                    id_field: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn manifest_load_rejects_invalid_replace_and_list_specs() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_manifest = |name: &str, sync: serde_json::Value| {
+            let path = dir.path().join(name);
+            std::fs::write(
+                &path,
+                serde_json::to_vec(&json!({
+                    "version": VERSION,
+                    "backupDir": "/tmp/backup",
+                    "entries": [{
+                        "name": "pi/settings.json",
+                        "harness": "pi",
+                        "source": "/nix/store/template",
+                        "target": "/home/u/.pi/agent/settings.json",
+                        "format": "json",
+                        "sync": sync,
+                    }]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            path
+        };
+
+        assert!(
+            Manifest::load(&write_manifest(
+                "empty-keys.json",
+                json!({"kind": "replace", "keys": []})
+            ))
+            .is_err()
+        );
+        assert!(
+            Manifest::load(&write_manifest(
+                "blank-key.json",
+                json!({"kind": "replace", "keys": [""]})
+            ))
+            .is_err()
+        );
+        assert!(
+            Manifest::load(&write_manifest(
+                "blank-field.json",
+                json!({"kind": "list", "field": ""})
+            ))
+            .is_err()
+        );
+        assert!(
+            Manifest::load(&write_manifest(
+                "blank-id.json",
+                json!({"kind": "list", "field": "packages", "idField": ""})
+            ))
+            .is_err()
+        );
     }
 }
